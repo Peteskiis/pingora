@@ -93,8 +93,6 @@ pub struct HttpSession {
     proxy_task_state: ProxyTaskState,
     /// An internal buffer to buf multiple body writes to reduce the underlying syscalls
     body_write_buf: BytesMut,
-    /// Track how many application (not on the wire) body bytes already sent
-    body_bytes_sent: usize,
     /// Track how many application (not on the wire) body bytes already read
     body_bytes_read: usize,
     /// Whether to update headers like connection, Date
@@ -189,7 +187,6 @@ impl HttpSession {
             read_timeout: Some(Duration::from_secs(60)),
             write_timeout: None,
             total_drain_timeout: None,
-            body_bytes_sent: 0,
             body_bytes_read: 0,
             retry_buffer: None,
             upgraded: false,
@@ -955,16 +952,9 @@ impl HttpSession {
     }
 
     async fn do_write_body(&mut self, buf: &[u8]) -> Result<Option<usize>> {
-        let written = self
-            .body_writer
+        self.body_writer
             .write_body(&mut self.underlying_stream, buf)
-            .await;
-
-        if let Ok(Some(num_bytes)) = written {
-            self.body_bytes_sent += num_bytes;
-        }
-
-        written
+            .await
     }
 
     /// Write response body to the client. Return `Ok(None)` when there shouldn't be more body
@@ -1051,10 +1041,6 @@ impl HttpSession {
             .write_body(&mut self.underlying_stream, &self.body_write_buf)
             .await;
 
-        if let Ok(Some(num_bytes)) = written {
-            self.body_bytes_sent += num_bytes;
-        }
-
         // make sure this buf is safe to reuse
         self.body_write_buf.clear();
 
@@ -1099,7 +1085,7 @@ impl HttpSession {
 
     /// Return how many response body bytes (application, not wire) already sent downstream
     pub fn body_bytes_sent(&self) -> usize {
-        self.body_bytes_sent
+        self.body_writer.body_bytes_sent()
     }
 
     /// Return how many request body bytes (application, not wire) already read from downstream
@@ -1633,14 +1619,10 @@ impl HttpSession {
                             .map_err(|e| e.into_down())?;
                     }
                     ProxyTaskWriter::WritingBody(_) => {
-                        let written = self
-                            .body_writer
+                        self.body_writer
                             .write_current_body_task(&mut self.underlying_stream)
                             .await
                             .map_err(|e| e.into_down())?;
-                        if let Some(n) = written {
-                            self.body_bytes_sent += n;
-                        }
                     }
                     ProxyTaskWriter::FinishingBody => {
                         self.body_writer
